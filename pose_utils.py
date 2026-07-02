@@ -14,7 +14,7 @@ def get_ab_labels(global_data_np_ab, segs_meta_ab, path_to_vid_dir='', segs_root
         fn.replace("alphapose_tracked_person.json", "annotations") for fn in clip_list if fn.endswith('.json'))
     labels = np.ones_like(global_data_np_ab)
     for clip in tqdm(clip_list):
-        type, scene_id, clip_id = re.findall('(abnormal|normal)_scene_(\d+)_scenario(.*)_annotations.*', clip)[0]
+        type, scene_id, clip_id = re.findall(r'(abnormal|normal)_scene_(\d+)_scenario(.*)_annotations.*', clip)[0]
         if type == "normal":
             continue
         clip_id = type + "_" + clip_id
@@ -96,7 +96,10 @@ def gen_clip_seg_data_np(clip_dict, start_ofst=0, seg_stride=4, seg_len=24, scen
     else:
         pose_segs_data_np = np.concatenate(pose_segs_data, axis=0)
         score_segs_data_np = np.concatenate(score_segs_data, axis=0)
-    global_pose_data_np = np.concatenate(global_pose_data, axis=0)
+    if len(global_pose_data) == 0:
+        global_pose_data_np = np.empty(0).reshape(0, 17, 3)
+    else:
+        global_pose_data_np = np.concatenate(global_pose_data, axis=0)
     del pose_segs_data
     
     if ret_keys:
@@ -180,4 +183,3 @@ def split_pose_to_segments(single_pose_np, single_pose_meta, single_pose_keys, s
             else:
                 pose_segs_meta.append([int(scene_id), int(clip_id), int(single_pose_meta[0]), int(start_key)])
     return pose_segs_np, pose_segs_meta, pose_score_np
-

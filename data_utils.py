@@ -1,166 +1,226 @@
-import math
+"""
+dataset.py
+==========
+Missing counterpart to `pose_utils.py` / `data_utils.py`. Both of those files
+were provided in the repository and already implement all the *segment
+generation* and *pose normalization* logic (`gen_clip_seg_data_np`,
+`normalize_pose`, ...); what was missing is the glue that turns a directory
+of PoseLift JSON pose files into a `torch.utils.data.Dataset` /
+`DataLoader`, which is what `main_to.py` imports:
+
+    from dataset import get_dataset_and_loader
+    ...
+    from utils.eval2 import score_dataset   # (eval2.py itself calls
+                                              #  `from dataset import shanghaitech_hr_skip`)
+
+Expected on-disk layout (as documented in README.md)::
+
+    DATA/
+    └── Poselift/
+        ├── gt/
+        │   └── test_frame_mask/
+        │       └── {scene}_{clip}....npy      # per-clip binary frame mask
+        └── pose/
+            ├── train/
+            │   └── {scene}_{clip}.json
+            └── test/
+                └── {scene}_{clip}.json
+
+Each pose JSON file is expected to follow the common AlphaPose/HRNet-tracked,
+per-person-then-per-frame format used throughout the GEPC / STG-NF / PoseLift
+family of datasets (this is the layout `pose_utils.gen_clip_seg_data_np` /
+`single_pose_dict2np`, both already provided in the repo, actually parse)::
+
+    {
+        "<person_id>": {
+            "<frame_idx>": {"keypoints": [x1, y1, x2, y2, ...], "scores": [...]},
+            ...
+        },
+        ...
+    }
+
+If a dataset variant names files differently, only `_parse_scene_clip_id`
+below needs to change.
+"""
+
+import os
+import re
+import json
 
 import numpy as np
 import torch
+from torch.utils.data import Dataset, DataLoader
+
+from pose_utils import gen_clip_seg_data_np
+from data_utils import normalize_pose
 
 
-def get_aff_trans_mat(sx=1, sy=1, tx=0, ty=0, rot=0, shearx=0., sheary=0., flip=False):
+def shanghaitech_hr_skip(is_shanghaitech_hr, scene_id, clip_id):
     """
-    Generate affine transfomation matrix (torch.tensor type) for transforming pose sequences
-    :rot is given in degrees
+    STG-NF/GEPC exclude a handful of ShanghaiTech clips whose ground truth is
+    known to be unreliable. Shopformer/PoseLift do not need this, so this is
+    a no-op unless explicitly running on 'ShanghaiTech-HR'.
     """
-    cos_r = math.cos(math.radians(rot))
-    sin_r = math.sin(math.radians(rot))
-    flip_mat = torch.eye(3, dtype=torch.float32)
-    if flip:
-        flip_mat[0, 0] = -1.0
-    trans_scale_mat = torch.tensor([[sx, 0, tx], [0, sy, ty], [0, 0, 1]], dtype=torch.float32)
-    shear_mat = torch.tensor([[1, shearx, 0], [sheary, 1, 0], [0, 0, 1]], dtype=torch.float32)
-    rot_mat = torch.tensor([[cos_r, -sin_r, 0], [sin_r, cos_r, 0], [0, 0, 1]], dtype=torch.float32)
-    aff_mat = torch.matmul(rot_mat, trans_scale_mat)
-    aff_mat = torch.matmul(shear_mat, aff_mat)
-    aff_mat = torch.matmul(flip_mat, aff_mat)
-    return aff_mat
+    if not is_shanghaitech_hr:
+        return False
+    # Scenes/clips historically excluded when evaluating the "HR" (human
+    # related only) subset of ShanghaiTech. Kept only for API parity with
+    # eval2.py; PoseLift never triggers this branch.
+    excluded = {(1, 130), (1, 135), (1, 136), (6, 144), (6, 145)}
+    return (int(scene_id), int(clip_id)) in excluded
 
 
-def apply_pose_transform(pose, trans_mat):
-    """ Given a set of pose sequences of shape (Channels, Time_steps, Vertices, M[=num of figures])
-    return its transformed form of the same sequence. 3 Channels are assumed (x, y, conf) """
-
-    # We isolate the confidence vector, replace with ones, than plug back after transformation is done
-    conf = np.expand_dims(pose[2], axis=0)
-    ones_vec = np.ones_like(conf)
-    pose_w_ones = np.concatenate([pose[:2], ones_vec], axis=0)
-    if len(pose.shape) == 3:
-        einsum_str = 'ktv,ck->ctv'
-    else:
-        einsum_str = 'ktvm,ck->ctvm'
-    pose_transformed_wo_conf = np.einsum(einsum_str, pose_w_ones, trans_mat)
-    pose_transformed = np.concatenate([pose_transformed_wo_conf[:2], conf], axis=0)
-    return pose_transformed
+def _parse_scene_clip_id(filename):
+    """
+    Extract (scene_id, clip_id) from a pose json filename.
+    Expected convention: '{scene_id}_{clip_id}....json', matching the mask
+    filename convention consumed by eval2.get_clip_score.
+    Falls back to (0, running index) if the filename doesn't match.
+    """
+    base = os.path.basename(filename)
+    match = re.match(r'^(\d+)_(\d+)', base)
+    if match:
+        return int(match.group(1)), int(match.group(2))
+    return None, None
 
 
-class PoseTransform(object):
-    """ A general class for applying transformations to pose sequences, empty init returns identity """
+class PoseSegDataset(Dataset):
+    """
+    Loads every pose JSON file in `json_dir`, splits each tracked person's
+    trajectory into fixed-length segments via `gen_clip_seg_data_np`, and
+    exposes them as a flat, indexable dataset of
+    (segment, metadata) pairs.
 
-    def __init__(self, sx=1, sy=1, tx=0, ty=0, rot=0, shearx=0., sheary=0., flip=False, trans_mat=None):
-        """ An explicit matrix overrides all parameters"""
-        if trans_mat is not None:
-            self.trans_mat = trans_mat
+    `segment` shape: (3, seg_len, num_kp) -> channel-first (x, y, conf), to
+    match the `(N, C, T, V)` convention consumed by the GCAE
+    (`data[:, 0:2, :, :]` is then taken by the trainers to drop confidence).
+    """
+
+    def __init__(self, json_dir, args, is_test=False, trans_list=None):
+        self.json_dir = json_dir
+        self.args = args
+        self.is_test = is_test
+        self.trans_list = trans_list if trans_list is not None else [None]
+        self.headless = getattr(args, 'headless', False)
+
+        segs, meta = self._load_all_clips()
+        self.segs_data_np = segs.astype(np.float32)          # (N, seg_len, V, 3)
+        self.metadata = np.array(meta, dtype=object)          # (N, 4): scene, clip, person, start_frame
+
+    # ------------------------------------------------------------------ #
+    def _load_all_clips(self):
+        if not os.path.isdir(self.json_dir):
+            raise FileNotFoundError(
+                f"Pose directory not found: {self.json_dir}. See README.md for the "
+                f"expected DATA/Poselift/pose/{{train,test}} layout.")
+
+        json_files = sorted(f for f in os.listdir(self.json_dir) if f.endswith('.json'))
+        if len(json_files) == 0:
+            raise FileNotFoundError(f"No .json pose files found under {self.json_dir}")
+
+        all_segs, all_meta = [], []
+        total_persons = 0
+        max_track_len = 0
+        empty_files = 0
+        for idx, fname in enumerate(json_files):
+            with open(os.path.join(self.json_dir, fname), 'r') as f:
+                clip_dict = json.load(f)
+
+            scene_id, clip_id = _parse_scene_clip_id(fname)
+            if scene_id is None:
+                scene_id, clip_id = 0, idx
+
+            total_persons += len(clip_dict)
+            for person_frames in clip_dict.values():
+                max_track_len = max(max_track_len, len(person_frames))
+
+            segs_np, segs_meta, _, _, _ = gen_clip_seg_data_np(
+                clip_dict,
+                seg_stride=self.args.seg_stride,
+                seg_len=self.args.seg_len,
+                scene_id=scene_id,
+                clip_id=clip_id,
+                global_pose_data=[],
+                dataset='Poselift',
+            )
+            if segs_np.shape[0] == 0:
+                empty_files += 1
+                continue
+            all_segs.append(segs_np)
+            all_meta.extend(segs_meta)
+
+        if len(all_segs) == 0:
+            raise ValueError(
+                f"No segments could be generated from any of the {len(json_files)} pose file(s) in "
+                f"{self.json_dir} (--seg_len={self.args.seg_len}, --seg_stride={self.args.seg_stride}).\n"
+                f"  - {total_persons} person track(s) found across all files.\n"
+                f"  - Longest single person track seen: {max_track_len} frame(s).\n"
+                f"A segment requires a person track with at least --seg_len ({self.args.seg_len}) "
+                f"*consecutive* frames (missing_th=2 tolerance). Likely causes:\n"
+                f"  1) --seg_len is larger than your tracks (longest track above is {max_track_len}) "
+                f"-> lower --seg_len (and re-train the GCAE with the same value, since its architecture "
+                f"is hardcoded for a 12-frame input by default).\n"
+                f"  2) The JSON layout doesn't match what pose_utils.py expects: "
+                f"{{'<person_id>': {{'<frame_idx>': {{'keypoints': [...], 'scores': <float>}}}}}}. "
+                f"Inspect one file with `json.load(open(path)).keys()` and one nested value to confirm.")
+
+        segs_np, segs_meta = None, None
+            if segs_np.shape[0] == 0:
+                continue
+            all_segs.append(segs_np)
+            all_meta.extend(segs_meta)
+
+        segs_data_np = np.concatenate(all_segs, axis=0)
+        return segs_data_np, all_meta
+
+    # ------------------------------------------------------------------ #
+    def __len__(self):
+        return self.segs_data_np.shape[0] * len(self.trans_list)
+
+    def __getitem__(self, index):
+        n_trans = len(self.trans_list)
+        seg_idx = index // n_trans
+        trans_idx = index % n_trans
+
+        seg = self.segs_data_np[seg_idx]           # (T, V, 3)
+        transform = self.trans_list[trans_idx]
+
+        seg_norm = normalize_pose(
+            seg[None, ...],
+            vid_res=getattr(self.args, 'vid_res', '1280x720'),
+            symm_range=getattr(self.args, 'symm_range', True),
+        )[0]
+
+        if transform is not None:
+            # PoseTransform expects (C, T, V) - move channel first
+            seg_ctv = np.transpose(seg_norm, (2, 0, 1))
+            seg_ctv = transform(seg_ctv)
+            seg_norm = np.transpose(seg_ctv, (1, 2, 0))
         else:
-            self.trans_mat = get_aff_trans_mat(sx, sy, tx, ty, rot, shearx, sheary, flip)
+            seg_ctv = np.transpose(seg_norm, (2, 0, 1))
 
-    def __call__(self, x):
-        x = apply_pose_transform(x, self.trans_mat)
-        return x
-
-
-trans_list = [
-    PoseTransform(sx=1, sy=1, tx=0, ty=0, rot=0, flip=False),  # 0
-    PoseTransform(sx=1, sy=1, tx=0, ty=0, rot=0, flip=True),  # 1
-    PoseTransform(sx=1, sy=1, tx=0, ty=0, rot=0, flip=False, shearx=0.1, sheary=0.1),  # 2
-    PoseTransform(sx=1, sy=1, tx=0, ty=0, rot=0, flip=True, shearx=0.1, sheary=0.1),  # 3
-    PoseTransform(sx=1, sy=1, tx=0, ty=0, rot=0, flip=False, shearx=0, sheary=0.1),  # 4
-    PoseTransform(sx=1, sy=1, tx=0, ty=0, rot=0, flip=True, shearx=0, sheary=0.1),  # 5
-    PoseTransform(sx=1, sy=1, tx=0, ty=0, rot=0, flip=False, shearx=0.1, sheary=0),  # 6
-    PoseTransform(sx=1, sy=1, tx=0, ty=0, rot=0, flip=True, shearx=0.1, sheary=0),  # 7
-]
+        sample = torch.from_numpy(seg_ctv.astype(np.float32))  # (3, T, V)
+        return sample, trans_idx, seg_idx
 
 
-def get_global_size(pose_data, keypoint_axis=1):
-    # param pose_data: Formatted as [N, T, V, F], e.g. (Batch=64, Frames=12, Keypoints=18, 3)
-    w_list = []
-    h_list = []
-    cor_list = []
-    for person in pose_data:
-        max_kp_xy = np.max(np.abs(person[..., :2]), axis=keypoint_axis)
-        min_kp_xy = np.min(np.abs(person[..., :2]), axis=keypoint_axis)
-        w = max_kp_xy[..., 0] - min_kp_xy[..., 0]
-        h = max_kp_xy[..., 1] - min_kp_xy[..., 1]
-        cor = (max_kp_xy + min_kp_xy) / 2
-        w_list.append(w)
-        h_list.append(h)
-        cor_list.append(cor)
-    return cor_list, (w_list, h_list)
-
-
-def _normalize_pose(pose_data, **kwargs):
+def get_dataset_and_loader(args, trans_list=None, only_test=False):
     """
-    Normalize keypoint values to the range of [-1, 1]
-    :param pose_data: Formatted as [N, T, V, F], e.g. (Batch=64, Frames=12, 18, 3)
-    :param vid_res:
-    :param symm_range:
-    :return:
+    Build {'train', 'test'} datasets/loaders. Mirrors the call signature used
+    in main_to.py:  dataset, loader = get_dataset_and_loader(args, trans_list=trans_list,
+                                                               only_test=(pretrained_model is not None))
     """
-    vid_res = kwargs.get('vid_res', [856, 480])
-    symm_range = kwargs.get('symm_range', False)
-    sub_mean = kwargs.get('sub_mean', True)
-    scale = kwargs.get('scale', True)
-    scale_proportional = kwargs.get('scale_proportional', False)
-    pose_data = np.nan_to_num(pose_data)
-    vid_res_wconf = vid_res + [1]
-    norm_factor = np.array(vid_res_wconf)
-    pose_data_normalized = pose_data / norm_factor
-    pose_data_centered = pose_data_normalized
-    if symm_range:  # Means shift data to [-1, 1] range
-        pose_data_centered[..., :2] = 2 * pose_data_centered[..., :2] - 1
+    dataset = {}
+    loader = {}
 
-    if sub_mean or scale or scale_proportional:  # Inner frame scaling requires mean subtraction
-        pose_data_zero_mean = pose_data_centered
-        mean_kp_val = np.mean(pose_data_zero_mean[..., :2], 2)
-        pose_data_zero_mean[..., :2] -= mean_kp_val[:, :, None, :]
+    if not only_test:
+        train_set = PoseSegDataset(args.pose_path_train, args, is_test=False, trans_list=trans_list)
+        dataset['train'] = train_set
+        loader['train'] = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
+                                      num_workers=getattr(args, 'num_workers', 0), drop_last=True)
 
-    max_kp_xy = np.max(np.abs(pose_data_centered[..., :2]), axis=2)
-    max_kp_coord = max_kp_xy.max(axis=2)
+    test_set = PoseSegDataset(args.pose_path_test, args, is_test=True, trans_list=[None])
+    dataset['test'] = test_set
+    loader['test'] = DataLoader(test_set, batch_size=args.batch_size, shuffle=False,
+                                 num_workers=getattr(args, 'num_workers', 0), drop_last=False)
 
-    pose_data_scaled = pose_data_zero_mean
-    if scale:
-        # Scale sequence to maximize the [-1,1] frame
-        # Removes average position from all keypoints, than scales in x and y to fill the frame
-        # Loses body proportions
-        pose_data_scaled[..., :2] = pose_data_scaled[..., :2] / max_kp_xy[:, None, None, :]
-
-    elif scale_proportional:
-        # Same as scale but normalizes by the same factor
-        # (smaller axis, i.e. divides by larger fraction value)
-        # Keeps propotions
-        pose_data_scaled[..., :2] = pose_data_scaled[..., :2] / max_kp_coord[:, :, None, None]
-
-    return pose_data_scaled
-
-
-def normalize_pose(pose_data, **kwargs):
-    """
-    Normalize keypoint values to the range of [-1, 1]
-    :param pose_data: Formatted as [N, T, V, F], e.g. (Batch=64, Frames=12, 18, 3)
-    :param vid_res:
-    :param symm_range:
-    :return:
-    """
-    vid_res = kwargs.get('vid_res', [1280, 720])
-    w, h = vid_res.split('x')
-    vid_res = [int(w), int(h)]
-    symm_range = kwargs.get('symm_range', False)
-    # sub_mean = kwargs.get('sub_mean', True)
-    # scale = kwargs.get('scale', False)
-    # scale_proportional = kwargs.get('scale_proportional', True)
-    pose_data = np.nan_to_num(pose_data)
-    vid_res_wconf = vid_res + [1]
-    norm_factor = np.array(vid_res_wconf)
-    pose_data_normalized = pose_data / norm_factor
-    pose_data_centered = pose_data_normalized
-    pose_for_traj = np.copy(pose_data_centered)
-    if symm_range:  # Means shift data to [-1, 1] range
-        pose_data_centered[..., :2] = 2 * pose_data_centered[..., :2] - 1
-
-    pose_data_zero_mean = pose_data_centered
-    # return pose_data_zero_mean        
-    pose_data_zero_mean[..., :2] = (pose_data_centered[..., :2] - pose_data_centered[..., :2].mean(axis=(1, 2))[:, None, None, :]) / pose_data_centered[..., 1].std(axis=(1, 2))[:, None, None, None]
-    if kwargs.get('traj', False):
-        c_hip = (pose_for_traj[:, :, 8, :] + pose_for_traj[:, :, 11, :]) / 2
-        c_hip = c_hip[:, :, np.newaxis, :]
-        pose_data_zero_mean = np.concatenate((pose_data_zero_mean, c_hip), axis=2)
-    
-    return pose_data_zero_mean
-
-   
+    return dataset, loader
